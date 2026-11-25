@@ -32433,7 +32433,12 @@ func (c *Checker) getSymbolOfNameOrPropertyAccessExpression(name *ast.Node) *ast
 			if ast.IsPropertyAccessExpression(name) {
 				c.checkPropertyAccessExpression(name, CheckModeNormal, false /*writeOnly*/)
 				if links.resolvedSymbol == nil && !ast.IsPrivateIdentifier(name.Name()) {
-					links.resolvedSymbol = c.getApplicableIndexSymbol(
+					// The index signature's symbol is the answer to this question, and only to it: it is never cached
+					// in links.resolvedSymbol, which the checker's own checks read as "this access resolved to a
+					// property" (checkDeleteExpression's TS2790 among them). Cached there, a question asked before the
+					// file was checked changed what the check reported. getApplicableIndexSymbol keeps the symbol on
+					// its index info, so asking again answers the same symbol.
+					return c.getApplicableIndexSymbol(
 						c.checkExpressionCached(name.Expression()),
 						c.getLiteralTypeFromPropertyName(name.Name()),
 					)
