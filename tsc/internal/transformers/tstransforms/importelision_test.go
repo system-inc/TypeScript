@@ -50,7 +50,11 @@ func (p *fakeProgram) CommonSourceDirectory() tspath.RootedDirectoryPath {
 	panic("unimplemented")
 }
 
-func (p *fakeProgram) ContentMapperExtensions() []string {
+func (p *fakeProgram) ContentMapperExtensionForFileName(tspath.RootedFilePath) string {
+	return ""
+}
+
+func (p *fakeProgram) ContentMapperExtensionRewrites() []tspath.ExtensionRewrite {
 	return nil
 }
 
@@ -123,7 +127,7 @@ func (p *fakeProgram) SourceFiles() []*ast.SourceFile {
 }
 
 func (p *fakeProgram) BindSourceFiles() {
-	wg := core.NewWorkGroup(p.singleThreaded)
+	wg := core.NewWorkGroup(core.WorkGroupConcurrency(p.singleThreaded))
 	for _, file := range p.files {
 		if !file.IsBound() {
 			wg.Queue(func() {
@@ -263,9 +267,10 @@ func TestImportElision(t *testing.T) {
 				},
 			}, nil)
 
-			emitResolver := c.GetEmitResolver()
+			emitContext := printer.NewEmitContext()
+			emitResolver := c.NewEmitResolver(emitContext)
 
-			opts := &transformers.TransformOptions{CompilerOptions: compilerOptions, Context: printer.NewEmitContext(), EmitResolver: emitResolver, Resolver: emitResolver}
+			opts := &transformers.TransformOptions{CompilerOptions: compilerOptions, Context: emitContext, EmitResolver: emitResolver, Resolver: emitResolver}
 			file = tstransforms.NewTypeEraserTransformer(opts).TransformSourceFile(file)
 			file = tstransforms.NewImportElisionTransformer(opts).TransformSourceFile(file)
 			emittestutil.CheckEmit(t, nil, file, rec.output)

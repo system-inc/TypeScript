@@ -19,12 +19,15 @@ func sourceExtensionsProgram(t *testing.T, files map[string]any) (*Program, *tso
 	t.Helper()
 	fs := vfstest.FromMap(files, tspath.CaseSensitive)
 	host := NewCompilerHost(fs, "", nil, nil, nil)
-	config, configDiagnostics := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePathFromNormalized("/src/tsconfig.json"), nil, nil, fs, nil)
+	config, configDiagnostics := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePathFromNormalized("/src/tsconfig.json"), nil, nil, tsoptions.NewDefaultParseConfigHost(fs), nil)
 	messages := []string{}
 	for _, diagnostic := range append(configDiagnostics, config.GetConfigFileParsingDiagnostics()...) {
 		messages = append(messages, diagnostic.String())
 	}
-	program := NewProgram(ProgramOptions{Config: config, Host: host})
+	program, programError := NewProgram(t.Context(), ProgramOptions{Config: config, Host: host})
+	if programError != nil {
+		t.Fatal(programError)
+	}
 	return program, config, messages
 }
 
