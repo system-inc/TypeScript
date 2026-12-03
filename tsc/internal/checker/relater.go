@@ -1,6 +1,7 @@
 package checker
 
 import (
+	"maps"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -1376,6 +1377,18 @@ func (c *Checker) getAliasVariances(symbol *ast.Symbol) []VarianceFlags {
 // cached while measuring it, and the region is measured again from its smallest symbol, so every
 // entry ends with the same variances.
 func (c *Checker) getVariancesWorker(symbol *ast.Symbol, typeParameters []*Type) []VarianceFlags {
+	// While a region settles, the member being measured again reads its own references as unknown, as a
+	// generic always does while its variances are measured, and every other member reads as the variances
+	// it was assumed to have this round. See settleVarianceRegion.
+	if symbol == c.varianceSettling {
+		if stackIndex := c.getVarianceStackIndex(symbol); stackIndex >= 0 {
+			c.noteVarianceDependency(c.varianceStack[stackIndex].serial)
+		}
+		return emptyVariances
+	}
+	if assumed, isAssumed := c.varianceAssumed[symbol]; isAssumed {
+		return assumed
+	}
 	links := c.varianceLinks.Get(symbol)
 	if links.variances != nil {
 		if links.provisionalRoot != 0 {
@@ -1436,6 +1449,84 @@ func (c *Checker) getVariancesWorker(symbol *ast.Symbol, typeParameters []*Type)
 		provisionalStart: len(c.varianceProvisional),
 		relationLogStart: len(c.varianceRelationLog),
 	})
+	variances := c.measureVariances(symbol, typeParameters, links)
+	entry := c.varianceStack[len(c.varianceStack)-1]
+	c.varianceStack = c.varianceStack[:len(c.varianceStack)-1]
+	if len(c.varianceStack) == 0 {
+		c.resolutionStart = saveResolutionStart
+	}
+	// A restart from a smaller symbol, run while this entry was open, may already have measured this
+	// type. Its answer stands, and this entry's own measurement is dropped.
+	measuredElsewhere := links.variances != nil
+	if !measuredElsewhere {
+		links.variances = variances
+	}
+	if entry.lowLink < entry.serial {
+		// The measurement depended on a region still open below this entry, so keep the result
+		// only for the rest of that region's measurement, and carry the dependency to the caller.
+		for _, member := range c.varianceProvisional[entry.provisionalStart:] {
+			c.varianceLinks.Get(member.symbol).provisionalRoot = entry.lowLink
+		}
+		if !measuredElsewhere {
+			links.provisionalRoot = entry.lowLink
+			c.varianceProvisional = append(c.varianceProvisional, VarianceStackEntry{symbol: symbol, typeParameters: typeParameters})
+		}
+		c.noteVarianceDependency(entry.lowLink)
+		return links.variances
+	}
+	// This entry is the root of its region, so every member of the region is known.
+	members := slices.Clone(c.varianceProvisional[entry.provisionalStart:])
+	var smallest VarianceStackEntry
+	if !measuredElsewhere {
+		smallest = VarianceStackEntry{symbol: symbol, typeParameters: typeParameters}
+	}
+	for _, member := range members {
+		if smallest.symbol == nil || c.compareSymbols(member.symbol, smallest.symbol) < 0 {
+			smallest = member
+		}
+	}
+	// When the smallest symbol is already being restarted further up the call chain, this is part
+	// of that restart's measurement, which is the canonical one, so the region is kept as measured.
+	canonical := smallest.symbol == nil || smallest.symbol == symbol || slices.Contains(c.varianceRestarts, smallest.symbol)
+	for _, member := range members {
+		memberLinks := c.varianceLinks.Get(member.symbol)
+		memberLinks.provisionalRoot = 0
+		if !canonical {
+			memberLinks.variances = nil
+		}
+	}
+	c.varianceProvisional = c.varianceProvisional[:entry.provisionalStart]
+	if !canonical {
+		// Relation results cached during the measurement may rest on the discarded variances.
+		for _, logged := range c.varianceRelationLog[entry.relationLogStart:] {
+			delete(logged.relation.results, logged.key)
+		}
+	}
+	if canonical && len(members) > 0 {
+		// Every member of a region with more than one was measured while the others were open, reading
+		// their references to each other as unknown, so each variance holds only what the parts outside
+		// the circularity witness. The region settles those into the variances each member has given
+		// the others'.
+		region := append([]VarianceStackEntry{{symbol: symbol, typeParameters: typeParameters}}, members...)
+		c.settleVarianceRegion(region, entry.relationLogStart)
+	}
+	c.varianceRelationLog = c.varianceRelationLog[:entry.relationLogStart]
+	if canonical {
+		return links.variances
+	}
+	// The region was entered somewhere other than its smallest symbol. Measure it again from there,
+	// with nothing below it on the stack, so the variances don't depend on where it was entered.
+	if !measuredElsewhere {
+		links.variances = nil
+	}
+	c.restartVariances(smallest)
+	return c.getVariancesWorker(symbol, typeParameters)
+}
+
+// measureVariances compares instantiations of a generic type with marker types to learn each type
+// parameter's variance. It stops early when the type's variances were stored while it measured, by a
+// restart from a smaller symbol, whose answer stands.
+func (c *Checker) measureVariances(symbol *ast.Symbol, typeParameters []*Type, links *VarianceLinks) []VarianceFlags {
 	variances := make([]VarianceFlags, len(typeParameters))
 	for i, tp := range typeParameters {
 		modifiers := c.getTypeParameterModifiers(tp)
@@ -1481,69 +1572,152 @@ func (c *Checker) getVariancesWorker(symbol *ast.Symbol, typeParameters []*Type)
 		}
 		variances[i] = variance
 	}
-	entry := c.varianceStack[len(c.varianceStack)-1]
-	c.varianceStack = c.varianceStack[:len(c.varianceStack)-1]
-	if len(c.varianceStack) == 0 {
-		c.resolutionStart = saveResolutionStart
+	return variances
+}
+
+// settleVarianceRegion measures the members of a completed circular region again, each against the
+// variances the others had at the start of the round, until a round changes none. A round can only make a
+// variance stricter (combineSettledVariances), so it ends. Each round reads only the previous one, so the
+// result doesn't depend on the order the members are measured in, or on where the region was entered.
+// Relation results cached since relationLogStart rest on the variances a round assumed, so each member's
+// measurement starts without them, and none outlives the settling.
+//
+// A member's own references still read as unknown, as for any generic while it is measured, and a
+// measurement that reaches a generic outside the region measures it as ever. One that reaches back
+// into the region joins it, and one that depends on a region still open below this one makes the
+// whole region provisional on that region, which settles it again with its own members.
+func (c *Checker) settleVarianceRegion(region []VarianceStackEntry, relationLogStart int) {
+	slices.SortFunc(region, func(a, b VarianceStackEntry) int { return c.compareSymbols(a.symbol, b.symbol) })
+	lowest := uint64(0)
+	// Every member starts from the variance that allows every relation, so the rounds descend to the greatest
+	// fixed point: the variances structural comparison gives, which assumes a circular comparison holds. A
+	// first measurement taken while the region was open can be stricter than that, and since a round only
+	// tightens, starting from it can settle below the structural answer.
+	for _, member := range region {
+		c.varianceLinks.Get(member.symbol).variances = independentVariances(len(member.typeParameters))
 	}
-	// A restart from a smaller symbol, run while this entry was open, may already have measured this
-	// type. Its answer stands, and this entry's own measurement is dropped.
-	measuredElsewhere := links.variances != nil
-	if !measuredElsewhere {
-		links.variances = variances
-	}
-	if entry.lowLink < entry.serial {
-		// The measurement depended on a region still open below this entry, so keep the result
-		// only for the rest of that region's measurement, and carry the dependency to the caller.
-		for _, member := range c.varianceProvisional[entry.provisionalStart:] {
-			c.varianceLinks.Get(member.symbol).provisionalRoot = entry.lowLink
+	for round := 0; round < maxVarianceSettleRounds; round++ {
+		c.forgetVarianceRelations(relationLogStart)
+		assumed := make(map[*ast.Symbol][]VarianceFlags, len(c.varianceAssumed)+len(region))
+		maps.Copy(assumed, c.varianceAssumed)
+		for _, member := range region {
+			assumed[member.symbol] = c.varianceLinks.Get(member.symbol).variances
 		}
-		if !measuredElsewhere {
-			links.provisionalRoot = entry.lowLink
-			c.varianceProvisional = append(c.varianceProvisional, VarianceStackEntry{symbol: symbol, typeParameters: typeParameters})
+		saveAssumed := c.varianceAssumed
+		c.varianceAssumed = assumed
+		measured := make([][]VarianceFlags, len(region))
+		var joined []VarianceStackEntry
+		for index, member := range region {
+			// Marker types share their marker type parameters, so two members compare the same pair of
+			// types, once as one's markers, compared structurally, and once as the other's references,
+			// related through its assumed variances. Each member is measured with no relation result
+			// another member's measurement cached.
+			c.forgetVarianceRelations(relationLogStart)
+			saveSettling := c.varianceSettling
+			c.varianceSettling = member.symbol
+			c.varianceSerial++
+			c.varianceStack = append(c.varianceStack, VarianceStackEntry{
+				symbol:           member.symbol,
+				typeParameters:   member.typeParameters,
+				serial:           c.varianceSerial,
+				lowLink:          c.varianceSerial,
+				provisionalStart: len(c.varianceProvisional),
+				relationLogStart: len(c.varianceRelationLog),
+			})
+			measured[index] = c.measureVariances(member.symbol, member.typeParameters, &VarianceLinks{})
+			pushed := c.varianceStack[len(c.varianceStack)-1]
+			c.varianceStack = c.varianceStack[:len(c.varianceStack)-1]
+			c.varianceSettling = saveSettling
+			if pushed.lowLink < pushed.serial && (lowest == 0 || pushed.lowLink < lowest) {
+				lowest = pushed.lowLink
+			}
+			for _, reached := range c.varianceProvisional[pushed.provisionalStart:] {
+				c.varianceLinks.Get(reached.symbol).provisionalRoot = 0
+				if !slices.ContainsFunc(region, func(entry VarianceStackEntry) bool { return entry.symbol == reached.symbol }) &&
+					!slices.ContainsFunc(joined, func(entry VarianceStackEntry) bool { return entry.symbol == reached.symbol }) {
+					joined = append(joined, reached)
+				}
+			}
+			c.varianceProvisional = c.varianceProvisional[:pushed.provisionalStart]
 		}
-		c.noteVarianceDependency(entry.lowLink)
-		return links.variances
-	}
-	// This entry is the root of its region, so every member of the region is known.
-	members := c.varianceProvisional[entry.provisionalStart:]
-	var smallest VarianceStackEntry
-	if !measuredElsewhere {
-		smallest = VarianceStackEntry{symbol: symbol, typeParameters: typeParameters}
-	}
-	for _, member := range members {
-		if smallest.symbol == nil || c.compareSymbols(member.symbol, smallest.symbol) < 0 {
-			smallest = member
+		c.varianceAssumed = saveAssumed
+		c.forgetVarianceRelations(relationLogStart)
+		changed := len(joined) > 0
+		for index, member := range region {
+			memberLinks := c.varianceLinks.Get(member.symbol)
+			settled := combineSettledVariances(memberLinks.variances, measured[index])
+			if !slices.Equal(settled, memberLinks.variances) {
+				memberLinks.variances = settled
+				changed = true
+			}
+		}
+		if len(joined) > 0 {
+			region = append(region, joined...)
+			slices.SortFunc(region, func(a, b VarianceStackEntry) int { return c.compareSymbols(a.symbol, b.symbol) })
+		}
+		if !changed {
+			break
 		}
 	}
-	// When the smallest symbol is already being restarted further up the call chain, this is part
-	// of that restart's measurement, which is the canonical one, so the region is kept as measured.
-	canonical := smallest.symbol == nil || smallest.symbol == symbol || slices.Contains(c.varianceRestarts, smallest.symbol)
-	for _, member := range members {
-		memberLinks := c.varianceLinks.Get(member.symbol)
-		memberLinks.provisionalRoot = 0
-		if !canonical {
-			memberLinks.variances = nil
+	if lowest != 0 && len(c.varianceStack) != 0 {
+		for _, member := range region {
+			c.varianceLinks.Get(member.symbol).provisionalRoot = lowest
+			c.varianceProvisional = append(c.varianceProvisional, member)
 		}
+		c.noteVarianceDependency(lowest)
 	}
-	c.varianceProvisional = c.varianceProvisional[:entry.provisionalStart]
-	if !canonical {
-		// Relation results cached during the measurement may rest on the discarded variances.
-		for _, logged := range c.varianceRelationLog[entry.relationLogStart:] {
-			delete(logged.relation.results, logged.key)
+}
+
+// forgetVarianceRelations deletes every relation result cached since logStart, which rests on variances
+// a region was measured against.
+func (c *Checker) forgetVarianceRelations(logStart int) {
+	for _, logged := range c.varianceRelationLog[logStart:] {
+		delete(logged.relation.results, logged.key)
+	}
+	c.varianceRelationLog = c.varianceRelationLog[:logStart]
+}
+
+// independentVariances is a variance for each of count type parameters that allows every relation.
+func independentVariances(count int) []VarianceFlags {
+	variances := make([]VarianceFlags, count)
+	for index := range variances {
+		variances[index] = VarianceFlagsIndependent
+	}
+	return variances
+}
+
+// maxVarianceSettleRounds bounds the rounds a region settles in. A variance only grows stricter from round
+// to round, through at most three steps of its kind and two flags, so a region settles in far fewer.
+const maxVarianceSettleRounds = 16
+
+// combineSettledVariances is the stricter of two measurements of a type's variances: a relation between
+// instantiations holds only where both allow it, and either's unmeasurable or unreliable flag is kept.
+// An independent type parameter allows every relation, so it is kept only where both measured it so.
+func combineSettledVariances(previous []VarianceFlags, measured []VarianceFlags) []VarianceFlags {
+	if len(previous) != len(measured) {
+		return measured
+	}
+	combined := make([]VarianceFlags, len(measured))
+	for index := range measured {
+		allows := func(variance VarianceFlags, direction VarianceFlags) bool {
+			return variance&VarianceFlagsVarianceMask == VarianceFlagsIndependent || variance&direction != 0
 		}
+		previousKind := previous[index] & VarianceFlagsVarianceMask
+		measuredKind := measured[index] & VarianceFlagsVarianceMask
+		var kind VarianceFlags
+		if previousKind == VarianceFlagsIndependent && measuredKind == VarianceFlagsIndependent {
+			kind = VarianceFlagsIndependent
+		} else {
+			if allows(previous[index], VarianceFlagsCovariant) && allows(measured[index], VarianceFlagsCovariant) {
+				kind |= VarianceFlagsCovariant
+			}
+			if allows(previous[index], VarianceFlagsContravariant) && allows(measured[index], VarianceFlagsContravariant) {
+				kind |= VarianceFlagsContravariant
+			}
+		}
+		combined[index] = kind | (previous[index]|measured[index])&VarianceFlagsAllowsStructuralFallback
 	}
-	c.varianceRelationLog = c.varianceRelationLog[:entry.relationLogStart]
-	if canonical {
-		return links.variances
-	}
-	// The region was entered somewhere other than its smallest symbol. Measure it again from there,
-	// with nothing below it on the stack, so the variances don't depend on where it was entered.
-	if !measuredElsewhere {
-		links.variances = nil
-	}
-	c.restartVariances(smallest)
-	return c.getVariancesWorker(symbol, typeParameters)
+	return combined
 }
 
 // restartVariances measures a type's variances with nothing below it on the variance stack. A

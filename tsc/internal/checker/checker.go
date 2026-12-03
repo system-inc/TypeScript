@@ -852,6 +852,8 @@ type Checker struct {
 	varianceProvisional                         []VarianceStackEntry
 	varianceRelationLog                         []VarianceRelationEntry
 	varianceRestarts                            []*ast.Symbol
+	varianceAssumed                             map[*ast.Symbol][]VarianceFlags
+	varianceSettling                            *ast.Symbol
 	callResolutionStack                         []*ast.Node
 	apparentArgumentCount                       *int
 	lastGetCombinedNodeFlagsNode                *ast.Node
